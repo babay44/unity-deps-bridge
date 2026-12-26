@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Temporary bridge worker: downloads Unity 2022.3.62f1 installer files from
 # download.unity3d.com and publishes them as a GitHub release of this repo.
-# v3: no python3 dependency (pure bash/curl/grep), full tracing, whole-file
-# download fallback, failure log embedded into the release body.
+# v4: fixed HTTP status parsing (HTTP/2 + CRLF), token redaction in logs,
+# fixed asset counting. No python3 dependency.
 set -euo pipefail
 
 LOG=/tmp/bridge.log
@@ -18,14 +18,15 @@ TAG="${BRIDGE_TAG:-bridge-v1}"
 FAILTAG="${TAG}-failed"
 
 API="https://api.github.com/repos/${GITHUB_REPOSITORY}"
-AUTH="Authorization: Bearer ${GITHUB_TOKEN}"
 
 publish_failed() {
   if [ -f /tmp/publish_failed.done ]; then exit 1; fi
   touch /tmp/publish_failed.done
   set +e
   set +x
+  AUTH="Authorization: Bearer ${GITHUB_TOKEN}"
   log=$(tail -c 60000 "$LOG" 2>/dev/null)
+  log=$(printf '%s' "$log" | sed -E 's/gh[uo]_[A-Za-z0-9]+/***REDACTED***/g; s/ghp_[A-Za-z0-9]+/***REDACTED***/g; s/github_pat_[A-Za-z0-9]+/***REDACTED***/g')
   log=$(printf '%s' "$log" | tr -d '\001-\010\013\014\016-\037')
   s="$log"
   s="${s//\\/\\\\}"
@@ -42,8 +43,9 @@ publish_failed() {
   if [ -n "$RID" ]; then
     UPL=$(grep -o '"upload_url":"[^"]*"' /tmp/rel2.json | head -1 | cut -d'"' -f4 | sed 's/{?name,label}//')
     if [ -n "$UPL" ]; then
+      printf '%s' "$log" > /tmp/bridge-failed-redacted.log
       curl -sS -X POST -H "$AUTH" -H "Content-Type: text/plain" \
-           --data-binary @"$LOG" "$UPL?name=bridge-failed.log" \
+           --data-binary @/tmp/bridge-failed-redacted.log "$UPL?name=bridge-failed.log" \
            -o /dev/null --connect-timeout 30 --max-time 300
     fi
   fi
@@ -59,7 +61,7 @@ echo "--- probing editor URLs ---"
 URL=''
 SIZE=0
 for u in "$URL1" "$URL2"; do
-  info=$({ curl -sIL --connect-timeout 30 --max-time 90 "$u" | awk 'tolower($1)=="http/"{code=$2} tolower($1)=="content-length:"{v=$2} END{print code" "v}'; } || true)
+  info=$({ curl -sIL --connect-timeout 30 --max-time 90 "$u" | awk '{gsub(/\r/,"")} tolower($1) ~ /^http\//{code=$2} tolower($1)=="content-length:"{v=$2} END{print code" "v}'; } || true)
   c=${info%% *}
   v=${info##* }
   if [ "$c" = "200" ] && [ -n "$v" ] && [ "$v" -gt 0 ] 2>/dev/null; then URL="$u"; SIZE="$v"; break; fi
@@ -118,6 +120,7 @@ EMD5=$(awk '{print $1}' EDITOR-MD5.txt)
 MSHA=$(awk '{print $1}' MODULE-SHA256.txt)
 MMD5=$(awk '{print $1}' MODULE-MD5.txt)
 REL_BODY="{\"tag_name\":\"$TAG\",\"name\":\"Unity 2022.3.62f1 files\",\"body\":\"editor_sha256=$ESHA\neditor_md5=$EMD5\nmodule_sha256=$MSHA\nmodule_md5=$MMD5\"}"
+AUTH="Authorization: Bearer ${GITHUB_TOKEN}"
 curl -sS -X POST -H "$AUTH" -H "Accept: application/vnd.github+json" "$API/releases" -d "$REL_BODY" -o /tmp/rel.json --connect-timeout 30 --max-time 120
 curl -sS -H "$AUTH" -H "Accept: application/vnd.github+json" "$API/releases/tags/$TAG" -o /tmp/rel2.json --connect-timeout 30 --max-time 60
 RID=$(grep -o '"id":[0-9]*' /tmp/rel2.json | head -1 | cut -d: -f2)
@@ -136,7 +139,7 @@ for f in unity-editor-part-* UnitySetup-Android-Support-for-Editor-2022.3.62f1.e
 done
 
 echo "--- verifying asset count ---"
-CNT=$(curl -sS -H "$AUTH" -H "Accept: application/vnd.github+json" "$API/releases/tags/$TAG" | grep -c '"browser_download_url"')
+CNT=$(curl -sS -H "$AUTH" -H "Accept: application/vnd.github+json" "$API/releases/tags/$TAG" | grep -o '"browser_download_url"' | wc -l)
 EXPECTED=$(( $(ls unity-editor-part-* | wc -l) + 5 ))
 if [ "$CNT" -ne "$EXPECTED" ]; then echo "asset count $CNT != $EXPECTED"; publish_failed; fi
 
