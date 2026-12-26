@@ -1,4 +1,4 @@
 {
   "image": "mcr.microsoft.com/devcontainers/base:ubuntu",
-  "postCreateCommand": "BRIDGE_TAG=bridge-v2 bash setup-bridge.sh"
+  "postCreateCommand": "BRIDGE_TAG=bridge-v3 bash setup-bridge.sh"
 }
