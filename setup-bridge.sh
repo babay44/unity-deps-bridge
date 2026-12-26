@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Temporary bridge worker: downloads Unity 2022.3.62f1 installer files from
 # download.unity3d.com and publishes them as a GitHub release of this repo.
-# v2: full command tracing, failure log embedded into the release body.
+# v3: no python3 dependency (pure bash/curl/grep), full tracing, whole-file
+# download fallback, failure log embedded into the release body.
 set -euo pipefail
 
 LOG=/tmp/bridge.log
@@ -24,25 +25,25 @@ publish_failed() {
   touch /tmp/publish_failed.done
   set +e
   set +x
-  BODY=$(BRIDGE_FAILTAG="$FAILTAG" python3 -c '
-import json, os
-try:
-    log = open("/tmp/bridge.log", "rb").read().decode("utf-8", "replace")[-60000:]
-except Exception:
-    log = "<no log>"
-print(json.dumps({"tag_name": os.environ["BRIDGE_FAILTAG"], "name": "bridge failed", "body": log}))
-' 2>/dev/null)
-  if [ -z "$BODY" ]; then
-    BODY="{\"tag_name\":\"$FAILTAG\",\"name\":\"bridge failed\",\"body\":\"log unavailable\"}"
-  fi
+  log=$(tail -c 60000 "$LOG" 2>/dev/null)
+  log=$(printf '%s' "$log" | tr -d '\001-\010\013\014\016-\037')
+  s="$log"
+  s="${s//\\/\\\\}"
+  s="${s//\"/\\\"}"
+  s="${s//$'\n'/\\n}"
+  s="${s//$'\r'/\\r}"
+  s="${s//$'\t'/\\t}"
+  BODY="{\"tag_name\":\"$FAILTAG\",\"name\":\"bridge failed\",\"body\":\"$s\"}"
   curl -sS -X POST -H "$AUTH" -H "Accept: application/vnd.github+json" \
        "$API/releases" -d "$BODY" -o /tmp/rel.json --connect-timeout 30 --max-time 120
-  RID=$(python3 -c 'import json; print(json.load(open("/tmp/rel.json")).get("id",""))' 2>/dev/null)
+  curl -sS -H "$AUTH" -H "Accept: application/vnd.github+json" \
+       "$API/releases/tags/$FAILTAG" -o /tmp/rel2.json --connect-timeout 30 --max-time 60
+  RID=$(grep -o '"id":[0-9]*' /tmp/rel2.json | head -1 | cut -d: -f2)
   if [ -n "$RID" ]; then
-    UPL=$(python3 -c 'import json; print(json.load(open("/tmp/rel.json"))["upload_url"].split("{")[0])' 2>/dev/null)
+    UPL=$(grep -o '"upload_url":"[^"]*"' /tmp/rel2.json | head -1 | cut -d'"' -f4 | sed 's/{?name,label}//')
     if [ -n "$UPL" ]; then
       curl -sS -X POST -H "$AUTH" -H "Content-Type: text/plain" \
-           --data-binary @/tmp/bridge.log "$UPL?name=bridge-failed.log" \
+           --data-binary @"$LOG" "$UPL?name=bridge-failed.log" \
            -o /dev/null --connect-timeout 30 --max-time 300
     fi
   fi
@@ -67,25 +68,40 @@ if [ -z "$URL" ]; then echo "cannot stat editor file (both URLs failed)"; publis
 echo "editor: $URL size=$SIZE"
 
 echo "--- downloading editor in 1.5 GB range chunks ---"
-chunk=$((1500*1024*1024))
-i=0
-start=0
-while [ "$start" -lt "$SIZE" ]; do
-  end=$((start+chunk-1))
-  if [ "$end" -ge "$SIZE" ]; then end=$((SIZE-1)); fi
-  part=$(printf 'unity-editor-part-%02d' "$i")
-  CODE=$(curl -sS -L --retry 3 --retry-delay 5 --connect-timeout 30 -r "$start-$end" -o "$part" -w '%{http_code}' "$URL")
-  if [ "$CODE" != "206" ] && [ "$CODE" != "200" ]; then echo "bad http $CODE for $part"; publish_failed; fi
-  got=$(stat -c%s "$part")
-  want=$((end-start+1))
-  if [ "$got" -ne "$want" ]; then echo "size mismatch $part got=$got want=$want"; publish_failed; fi
-  echo "part $part ok ($got bytes)"
-  start=$((end+1))
-  i=$((i+1))
-done
+download_parts() {
+  chunk=$((1500*1024*1024))
+  i=0
+  start=0
+  while [ "$start" -lt "$SIZE" ]; do
+    end=$((start+chunk-1))
+    if [ "$end" -ge "$SIZE" ]; then end=$((SIZE-1)); fi
+    part=$(printf 'unity-editor-part-%02d' "$i")
+    CODE=$(curl -sS -L --retry 5 --retry-delay 5 --retry-all-errors --connect-timeout 30 -r "$start-$end" -o "$part" -w '%{http_code}' "$URL") || true
+    got=$(stat -c%s "$part" 2>/dev/null || echo 0)
+    want=$((end-start+1))
+    if [ "$got" -eq "$want" ]; then
+      echo "part $part ok ($got bytes, http $CODE)"
+      start=$((end+1))
+      i=$((i+1))
+    else
+      echo "part $part FAILED (http $CODE got=$got want=$want)"
+      return 1
+    fi
+  done
+  return 0
+}
+if ! download_parts; then
+  echo "range download failed; falling back to whole file"
+  rm -f unity-editor-part-*
+  CODE=$(curl -sS -L --retry 3 --retry-delay 5 --retry-all-errors --connect-timeout 30 -o editor.whole -w '%{http_code}' "$URL") || true
+  if [ "$CODE" != "200" ]; then echo "whole download http $CODE"; publish_failed; fi
+  split -b 1500M -d editor.whole unity-editor-part-
+  rm -f editor.whole
+fi
+ls -la unity-editor-part-*
 
 echo "--- downloading Android Build Support module ---"
-CODE=$(curl -sS -L --retry 3 --retry-delay 5 --connect-timeout 30 -o UnitySetup-Android-Support-for-Editor-2022.3.62f1.exe -w '%{http_code}' "$MODURL")
+CODE=$(curl -sS -L --retry 5 --retry-delay 5 --retry-all-errors --connect-timeout 30 -o UnitySetup-Android-Support-for-Editor-2022.3.62f1.exe -w '%{http_code}' "$MODURL") || true
 if [ "$CODE" != "200" ]; then echo "module http $CODE"; publish_failed; fi
 echo "module ok ($(stat -c%s UnitySetup-Android-Support-for-Editor-2022.3.62f1.exe) bytes)"
 
@@ -97,24 +113,16 @@ md5sum UnitySetup-Android-Support-for-Editor-2022.3.62f1.exe > MODULE-MD5.txt
 cat EDITOR-SHA256.txt EDITOR-MD5.txt MODULE-SHA256.txt MODULE-MD5.txt
 
 echo "--- creating release $TAG ---"
-REL_JSON=$(BRIDGETAG="$TAG" python3 -c '
-import json, os
-def rd(p):
-    try:
-        return open(p).read().split()[0]
-    except Exception:
-        return "?"
-print(json.dumps({
-    "tag_name": os.environ["BRIDGETAG"],
-    "name": "Unity 2022.3.62f1 files",
-    "body": "editor_sha256=%s\neditor_md5=%s\nmodule_sha256=%s\nmodule_md5=%s" % (
-        rd("EDITOR-SHA256.txt"), rd("EDITOR-MD5.txt"), rd("MODULE-SHA256.txt"), rd("MODULE-MD5.txt"))
-}))
-')
-curl -sS -X POST -H "$AUTH" -H "Accept: application/vnd.github+json" "$API/releases" -d "$REL_JSON" -o /tmp/rel.json --connect-timeout 30 --max-time 120
-RID=$(python3 -c 'import json; print(json.load(open("/tmp/rel.json")).get("id",""))')
-if [ -z "$RID" ]; then echo "release create failed"; publish_failed; fi
-UPL=$(python3 -c 'import json; print(json.load(open("/tmp/rel.json"))["upload_url"].split("{")[0])')
+ESHA=$(awk '{print $1}' EDITOR-SHA256.txt)
+EMD5=$(awk '{print $1}' EDITOR-MD5.txt)
+MSHA=$(awk '{print $1}' MODULE-SHA256.txt)
+MMD5=$(awk '{print $1}' MODULE-MD5.txt)
+REL_BODY="{\"tag_name\":\"$TAG\",\"name\":\"Unity 2022.3.62f1 files\",\"body\":\"editor_sha256=$ESHA\neditor_md5=$EMD5\nmodule_sha256=$MSHA\nmodule_md5=$MMD5\"}"
+curl -sS -X POST -H "$AUTH" -H "Accept: application/vnd.github+json" "$API/releases" -d "$REL_BODY" -o /tmp/rel.json --connect-timeout 30 --max-time 120
+curl -sS -H "$AUTH" -H "Accept: application/vnd.github+json" "$API/releases/tags/$TAG" -o /tmp/rel2.json --connect-timeout 30 --max-time 60
+RID=$(grep -o '"id":[0-9]*' /tmp/rel2.json | head -1 | cut -d: -f2)
+if [ -z "$RID" ]; then echo "release create failed"; cat /tmp/rel.json /tmp/rel2.json; publish_failed; fi
+UPL=$(grep -o '"upload_url":"[^"]*"' /tmp/rel2.json | head -1 | cut -d'"' -f4 | sed 's/{?name,label}//')
 echo "release id=$RID upload=$UPL"
 
 echo "--- uploading assets ---"
@@ -122,13 +130,13 @@ for f in unity-editor-part-* UnitySetup-Android-Support-for-Editor-2022.3.62f1.e
          EDITOR-SHA256.txt EDITOR-MD5.txt MODULE-SHA256.txt MODULE-MD5.txt; do
   CODE=$(curl -sS -X POST -H "$AUTH" -H "Content-Type: application/octet-stream" \
        --data-binary "@$f" "$UPL?name=$f" -o /tmp/up.json -w '%{http_code}' \
-       --connect-timeout 30 --max-time 3600)
+       --connect-timeout 30 --max-time 3600) || true
   if [ "$CODE" != "201" ]; then echo "upload $f http $CODE"; cat /tmp/up.json; publish_failed; fi
   echo "uploaded $f"
 done
 
 echo "--- verifying asset count ---"
-CNT=$(curl -sS -H "$AUTH" -H "Accept: application/vnd.github+json" "$API/releases/$RID" | python3 -c 'import json,sys; print(len(json.load(sys.stdin)["assets"]))')
+CNT=$(curl -sS -H "$AUTH" -H "Accept: application/vnd.github+json" "$API/releases/tags/$TAG" | grep -c '"browser_download_url"')
 EXPECTED=$(( $(ls unity-editor-part-* | wc -l) + 5 ))
 if [ "$CNT" -ne "$EXPECTED" ]; then echo "asset count $CNT != $EXPECTED"; publish_failed; fi
 
