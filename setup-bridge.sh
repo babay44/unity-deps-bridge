@@ -39,9 +39,9 @@ publish_failed() {
        "$API/releases" -d "$BODY" -o /tmp/rel.json --connect-timeout 30 --max-time 120
   curl -sS -H "$AUTH" -H "Accept: application/vnd.github+json" \
        "$API/releases/tags/$FAILTAG" -o /tmp/rel2.json --connect-timeout 30 --max-time 60
-  RID=$(grep -o '"id":[0-9]*' /tmp/rel2.json | head -1 | cut -d: -f2)
+  RID=$(grep -oE '"id":[[:space:]]*[0-9]+' /tmp/rel2.json | head -1 | grep -oE '[0-9]+')
   if [ -n "$RID" ]; then
-    UPL=$(grep -o '"upload_url":"[^"]*"' /tmp/rel2.json | head -1 | cut -d'"' -f4 | sed 's/{?name,label}//')
+    UPL=$(grep -oE '"upload_url":[[:space:]]*"[^"]+"' /tmp/rel2.json | head -1 | grep -oE 'https://[^"]+' | sed 's/{?name,label}//')
     if [ -n "$UPL" ]; then
       printf '%s' "$log" > /tmp/bridge-failed-redacted.log
       curl -sS -X POST -H "$AUTH" -H "Content-Type: text/plain" \
@@ -121,18 +121,18 @@ MSHA=$(awk '{print $1}' MODULE-SHA256.txt)
 MMD5=$(awk '{print $1}' MODULE-MD5.txt)
 REL_BODY="{\"tag_name\":\"$TAG\",\"name\":\"Unity 2022.3.62f1 files\",\"body\":\"editor_sha256=$ESHA\neditor_md5=$EMD5\nmodule_sha256=$MSHA\nmodule_md5=$MMD5\"}"
 AUTH="Authorization: Bearer ${GITHUB_TOKEN}"
-curl -sS -X POST -H "$AUTH" -H "Accept: application/vnd.github+json" "$API/releases" -d "$REL_BODY" -o /tmp/rel.json --connect-timeout 30 --max-time 120
+CODE=$(curl -sS -o /tmp/rel.json -w '%{http_code}' -X POST -H "$AUTH" -H "Accept: application/vnd.github+json" "$API/releases" -d "$REL_BODY" --connect-timeout 30 --max-time 120) || true
 curl -sS -H "$AUTH" -H "Accept: application/vnd.github+json" "$API/releases/tags/$TAG" -o /tmp/rel2.json --connect-timeout 30 --max-time 60
-RID=$(grep -o '"id":[0-9]*' /tmp/rel2.json | head -1 | cut -d: -f2)
-if [ -z "$RID" ]; then echo "release create failed"; cat /tmp/rel.json /tmp/rel2.json; publish_failed; fi
-UPL=$(grep -o '"upload_url":"[^"]*"' /tmp/rel2.json | head -1 | cut -d'"' -f4 | sed 's/{?name,label}//')
+RID=$(grep -oE '"id":[[:space:]]*[0-9]+' /tmp/rel2.json | head -1 | grep -oE '[0-9]+')
+if [ -z "$RID" ]; then echo "release create failed (http $CODE)"; cat /tmp/rel.json; cat /tmp/rel2.json; publish_failed; fi
+UPL=$(grep -oE '"upload_url":[[:space:]]*"[^"]+"' /tmp/rel2.json | head -1 | grep -oE 'https://[^"]+' | sed 's/{?name,label}//')
 echo "release id=$RID upload=$UPL"
 
 echo "--- uploading assets ---"
 for f in unity-editor-part-* UnitySetup-Android-Support-for-Editor-2022.3.62f1.exe \
          EDITOR-SHA256.txt EDITOR-MD5.txt MODULE-SHA256.txt MODULE-MD5.txt; do
   CODE=$(curl -sS -X POST -H "$AUTH" -H "Content-Type: application/octet-stream" \
-       --data-binary "@$f" "$UPL?name=$f" -o /tmp/up.json -w '%{http_code}' \
+       -T "$f" "$UPL?name=$f" -o /tmp/up.json -w '%{http_code}' \
        --connect-timeout 30 --max-time 3600) || true
   if [ "$CODE" != "201" ]; then echo "upload $f http $CODE"; cat /tmp/up.json; publish_failed; fi
   echo "uploaded $f"
